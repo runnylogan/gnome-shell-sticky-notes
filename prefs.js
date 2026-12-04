@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: 2026 runnylogan
-// Preferences: keyboard shortcuts, snapping options and the notes folder.
+// Preferences: keyboard shortcuts, display, snapping options and the notes folder.
 
 import Adw from 'gi://Adw';
 import Gdk from 'gi://Gdk';
@@ -162,6 +162,22 @@ export default class StickyNotesPreferences extends ExtensionPreferences {
         for (const [key, title] of SHORTCUTS)
             group.add(new ShortcutRow(settings, key, title));
         page.add(group);
+
+        const display = new Adw.PreferencesGroup({title: 'Display'});
+        const onTop = new Adw.SwitchRow({
+            title: 'Keep notes on top',
+            subtitle: 'Show notes above windows. Off puts them on the desktop, beneath windows',
+        });
+        settings.bind('keep-on-top', onTop, 'active', Gio.SettingsBindFlags.DEFAULT);
+        display.add(onTop);
+
+        const mono = new Adw.SwitchRow({
+            title: 'Monospace font',
+            subtitle: 'Font for new notes, and for notes whose font button was never used. Each note has its own font button',
+        });
+        settings.bind('monospace-font', mono, 'active', Gio.SettingsBindFlags.DEFAULT);
+        display.add(mono);
+        page.add(display);
 
         const snapping = new Adw.PreferencesGroup({
             title: 'Snapping',
