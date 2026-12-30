@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: 2026 runnylogan
 // Sticky Notes — GNOME Shell 50–51 (with Markdown rendering)
-// Notes live in a layer above windows and below the top panel, are hidden in
+// Notes live in a layer above windows and below the top panel (or, with Keep
+// On Top off, on the desktop beneath every window), are hidden in
 // the Overview, and are stored in ~/.local/share/sticky-notes/notes.json (or
 // a folder chosen in Preferences, which a sync tool can share).
 
@@ -56,6 +57,29 @@ function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(v, hi));
 }
 
+function monitorWorkAreas() {
+    return Main.layoutManager.monitors.map((_, i) => Main.layoutManager.getWorkAreaForMonitor(i));
+}
+
+function fitNoteToWorkAreas(note, areas) {
+    let bestVisible = 0;
+    let bestDistance = Infinity;
+    let best = null;
+    for (const area of areas) {
+        const x = clamp(note.x, area.x, area.x + area.width - note.w);
+        const y = clamp(note.y, area.y, area.y + area.height - note.h);
+        const visible = Math.min(note.w, area.width) * Math.min(note.h, area.height);
+        const distance = (x - note.x) ** 2 + (y - note.y) ** 2;
+        if (visible > bestVisible || (visible === bestVisible && distance < bestDistance)) {
+            bestVisible = visible;
+            bestDistance = distance;
+            best = {x, y, w: Math.min(note.w, area.width), h: Math.min(note.h, area.height)};
+        }
+    }
+    if (best)
+        Object.assign(note, best);
+}
+
 function bounds(rects) {
     const x = Math.min(...rects.map(r => r.x));
     const y = Math.min(...rects.map(r => r.y));
@@ -107,6 +131,12 @@ function shortcutLabel(accel) {
 
 // Byte offset of every UTF-16 index in text (Pango attributes use bytes).
 // A one-line layout of text in a ClutterText's font, without its styling.
+// Rounding every glyph to a whole logical pixel spaces letters unevenly at
+// fractional scales such as 125%; let them sit at their true positions.
+function smoothText(ct) {
+    ct.get_pango_context()?.set_round_glyph_positions?.(false);
+}
+
 function plainLayout(ct, text) {
     const layout = ct.get_layout()?.copy();
     if (!layout)
@@ -239,13 +269,13 @@ function setActorCursor(actor, ...names) {
 
 // ---------------------------------------------------------------- storage
 
-// The notes themselves (text, colour) are kept in notes.json, in a folder
+// The notes themselves (title, text, colour, font) are kept in notes.json, in a folder
 // that may be shared between computers by a sync tool (Syncthing, Nextcloud
 // and the like). Everything about how they're laid out on this computer's
 // screens (positions, sizes, stacking, shown or hidden) is kept beside it in
 // a layout.json that always stays local.
 
-const SHARED_FIELDS = ['id', 'text', 'colour', 'modified'];
+const SHARED_FIELDS = ['id', 'title', 'text', 'colour', 'monospace', 'modified'];
 // Copies a sync tool leaves when two computers changed notes.json at once:
 // Syncthing's notes.sync-conflict-….json, Nextcloud's and Dropbox's
 // 'notes (… conflicted copy …).json'.
@@ -500,8 +530,9 @@ class Note {
             height: data.h,
         });
         this._applyColour();
+        this.applyFont();
 
-        // Header: [colour][new]  drag area  [delete]
+        // Header: [colour][font][new][title]  drag area  [delete]
         const header = new St.BoxLayout({style_class: 'sticky-note-header', x_expand: true});
 
         const colourBtn = this._button('color-select-symbolic', 'Change colour');
@@ -510,21 +541,42 @@ class Note {
         const newBtn = this._button('list-add-symbolic', 'New note');
         newBtn.connect('clicked', () => this._manager.newNote(this));
 
-        const dragArea = new St.Widget({
+        const titleBtn = this._button('document-edit-symbolic', 'Set title');
+        titleBtn.connect('clicked', () => this._editTitle());
+
+        const fontBtn = this._button('font-x-generic-symbolic', 'Switch between monospace and normal font');
+        fontBtn.connect('clicked', () => this._toggleFont());
+
+        const dragArea = new St.BoxLayout({
             style_class: 'sticky-note-drag',
             reactive: true,
             x_expand: true,
         });
+        this._dragArea = dragArea;
+        this._title = new St.Label({
+            style_class: 'sticky-note-title',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._title.clutter_text.set_ellipsize(Pango.EllipsizeMode.END);
+        dragArea.add_child(this._title);
+        this._syncTitle();
         setActorCursor(dragArea, 'MOVE', 'GRAB', 'FLEUR');
         this._makeDraggable(dragArea, (dx, dy, s) => {
-            this.actor.set_position(s.x + dx, s.y + dy);
+            const areas = monitorWorkAreas();
+            const px = s.px + dx, py = s.py + dy;
+            const target = areas.find(a => px >= a.x && px < a.x + a.width &&
+                py >= a.y && py < a.y + a.height);
+            this._fitGeometry({x: s.x + dx, y: s.y + dy, w: s.w, h: s.h}, target ? [target] : areas);
         }, false);
 
         this._deleteBtn = this._button('window-close-symbolic', 'Delete note');
         this._deleteBtn.connect('clicked', () => this._onDelete());
 
         header.add_child(colourBtn);
+        header.add_child(fontBtn);
         header.add_child(newBtn);
+        header.add_child(titleBtn);
         header.add_child(dragArea);
         header.add_child(this._deleteBtn);
 
@@ -535,6 +587,7 @@ class Note {
             x_expand: true,
         });
         const ct = this._entry.clutter_text;
+        smoothText(ct);
         ct.set_single_line_mode(false);
         ct.set_activatable(false);
         ct.set_line_wrap(true);
@@ -588,6 +641,7 @@ class Note {
             reactive: true,
         });
         const vt = this._view.clutter_text;
+        smoothText(vt);
         vt.set_line_wrap(true);
         vt.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR);
         vt.set_ellipsize(Pango.EllipsizeMode.NONE);
@@ -1228,6 +1282,22 @@ class Note {
         this.focus(line);
     }
 
+    // A note without its own choice follows the "Monospace font" setting.
+    applyFont() {
+        if (this.data.monospace ?? this._manager.monospace)
+            this.actor.add_style_class_name('monospace');
+        else
+            this.actor.remove_style_class_name('monospace');
+    }
+
+    _toggleFont() {
+        this.data.monospace = !(this.data.monospace ?? this._manager.monospace);
+        this.data.modified = Date.now();
+        this.applyFont();
+        this._syncTextHeight();
+        this._manager.scheduleSave();
+    }
+
     _button(iconName, label) {
         return new St.Button({
             style_class: 'sticky-note-button',
@@ -1274,6 +1344,70 @@ class Note {
         handle.add_action(pan);
     }
 
+    _syncTitle() {
+        const title = this.data.title ?? '';
+        this._title.text = title;
+        this._title.visible = !!title;
+    }
+
+    // Replace the title with an entry until Enter, Esc or leaving it.
+    _editTitle() {
+        if (this._titleEntry)
+            return;
+        this.raise();
+        const entry = new St.Entry({
+            style_class: 'sticky-note-title-entry',
+            can_focus: true,
+            x_expand: true,
+            text: this.data.title ?? '',
+            hint_text: 'Title',
+        });
+        const ct = entry.clutter_text;
+        let done = false;
+        const finish = (save, release) => {
+            if (done)
+                return;
+            done = true;
+            if (save)
+                this._setTitle(ct.get_text().trim());
+            this._titleEntry = null;
+            entry.destroy();
+            this._title.visible = !!this.data.title;
+            if (release)
+                this._manager.releaseFocus();
+        };
+        ct.connect('key-focus-out', () => finish(true, false));
+        const keys = new Clutter.KeyController();
+        keys.connect('key-press', () => {
+            const [, symbol] = keys.get_key();
+            if (symbol === Clutter.KEY_Escape) {
+                finish(false, true);
+                return Clutter.EVENT_STOP;
+            }
+            if (symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter ||
+                symbol === Clutter.KEY_ISO_Enter) {
+                finish(true, true);
+                return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_PROPAGATE;
+        });
+        ct.add_action(keys);
+        this._titleEntry = entry;
+        this._title.hide();
+        this._dragArea.insert_child_below(entry, null);
+        ct.grab_key_focus();
+        ct.set_selection(0, -1);
+    }
+
+    _setTitle(title) {
+        if (title === (this.data.title ?? ''))
+            return;
+        this.data.title = title || undefined;
+        this.data.modified = Date.now();
+        this._syncTitle();
+        this._manager.scheduleSave();
+    }
+
     _endDrag() {
         this._drag = null;
         this._grab?.dismiss();
@@ -1291,23 +1425,17 @@ class Note {
         this._manager.scheduleSave();
     }
 
+    _fitGeometry(rect, areas) {
+        fitNoteToWorkAreas(rect, areas);
+        this.actor.set_size(rect.w, rect.h);
+        this.actor.set_position(rect.x, rect.y);
+    }
+
     clampToScreen() {
-        if (this._zoomed)
-            return;
-        // Keep at least the header reachable on some monitor.
-        const [w] = this.actor.get_size();
-        const {x, y} = this.actor;
-        const monitors = Main.layoutManager.monitors;
-        const onScreen = monitors.some(m =>
-            x + w > m.x + 40 && x < m.x + m.width - 40 &&
-            y >= m.y && y < m.y + m.height - 40);
-        if (onScreen)
-            return;
-        const m = Main.layoutManager.primaryMonitor;
-        const panelH = Main.panel.height ?? 0;
-        this.actor.set_position(
-            Math.min(Math.max(x, m.x), m.x + m.width - w),
-            Math.min(Math.max(y, m.y + panelH), m.y + m.height - MIN_H));
+        if (!this._zoomed) {
+            const [w, h] = this.actor.get_size();
+            this._fitGeometry({x: this.actor.x, y: this.actor.y, w, h}, monitorWorkAreas());
+        }
     }
 
     _applyColour() {
@@ -1326,12 +1454,19 @@ class Note {
         this._manager.scheduleSave();
     }
 
-    // Take the text and colour from a newer copy of the note (from another
-    // computer), keeping the cursor where it was if it's being edited.
-    setContent({text, colour, modified}) {
+    // Take the text, colour and font from a newer copy of the note (from
+    // another computer), keeping the cursor where it was if it's being edited.
+    setContent({title, text, colour, monospace, modified}) {
         this.data.modified = modified;
         this.data.colour = colour;
         this._applyColour();
+        this.data.monospace = monospace;
+        this.applyFont();
+        this._syncTextHeight();
+        if (title !== this.data.title) {
+            this.data.title = title;
+            this._syncTitle();
+        }
         if (text === this.data.text)
             return;
         // Set first, so the editor's change doesn't count as a new edit.
@@ -1411,6 +1546,7 @@ class Note {
             this._rulesId = 0;
         }
         this._cancelZoomLater();
+        this._titleEntry = null;
         this._animGen = (this._animGen ?? 0) + 1;
         if (this._confirmId) {
             GLib.source_remove(this._confirmId);
@@ -1470,6 +1606,11 @@ class StickyNotesIndicator extends PanelMenu.Button {
             ext.liveMarkdown = state;
         });
         this.menu.addMenuItem(this._live);
+        this._top = new PopupMenu.PopupSwitchMenuItem('Keep On Top', true);
+        this._top.connect('toggled', (_item, state) => {
+            ext.keepOnTop = state;
+        });
+        this.menu.addMenuItem(this._top);
         this._snap = new PopupMenu.PopupSwitchMenuItem('Snap Notes', false);
         this._snap.connect('toggled', (_item, state) => {
             ext.snapNotes = state;
@@ -1489,6 +1630,7 @@ class StickyNotesIndicator extends PanelMenu.Button {
                 this._undelete.setSensitive(n > 0);
                 this._zoom.setToggleState(ext.zoomOnEdit);
                 this._live.setToggleState(ext.liveMarkdown);
+                this._top.setToggleState(ext.keepOnTop);
                 this._snap.setToggleState(ext.snapNotes);
             }
         });
@@ -1525,16 +1667,16 @@ export default class StickyNotesExtension extends Extension {
         this._syncId = 0;
         this._signals = [];
 
-        // Layer for all notes: above windows, below the top panel and its menus.
+        // Layer for all notes: above windows and below the top panel and its
+        // menus, or on the desktop. Non-reactive, so clicks between notes
+        // fall through to whatever is behind.
         this._layer = new Clutter.Actor({name: 'sticky-notes-layer', reactive: false});
-        // Non-reactive, so clicks between notes fall through to windows.
-        Main.layoutManager.addChrome(this._layer);
-        const ui = Main.layoutManager.uiGroup;
-        if (Main.layoutManager.panelBox.get_parent() === ui)
-            ui.set_child_below_sibling(this._layer, Main.layoutManager.panelBox);
+        this._layerOnTop = null;
+        this._placeLayer();
 
+        const areas = monitorWorkAreas();
         for (const data of this._state.notes)
-            this._addNote(data);
+            this._addNote(data, areas);
 
         this._indicator = new Indicator(this);
         Main.panel.addToStatusArea(this.uuid, this._indicator);
@@ -1556,6 +1698,22 @@ export default class StickyNotesExtension extends Extension {
         // Notes that lose focus go back to rendered Markdown.
         this._connect(global.stage, 'notify::key-focus', () => this._onKeyFocusChanged());
         this._connect(this._settings, 'changed::zoom-on-edit', () => this._onZoomSettingChanged());
+        this._connect(this._settings, 'changed::keep-on-top', () => this._placeLayer());
+        this._connect(this._settings, 'changed::monospace-font', () => {
+            for (const note of this._notes.values()) {
+                note.applyFont();
+                note._syncTextHeight();
+            }
+        });
+        // Windows opened, raised or lowered move the desktop layer's place.
+        this._connect(global.display, 'restacked', () => this._restackDesktopLayer());
+        this._windowOwner = {};
+        for (const child of global.window_group.get_children())
+            this._watchWindow(child);
+        this._connect(global.window_group, 'child-added', (_group, child) => {
+            this._watchWindow(child);
+            this._restackDesktopLayer();
+        });
         this._connect(this._settings, 'changed::live-markdown', () => {
             for (const note of this._notes.values()) {
                 note._syncLiveStyle(true);
@@ -1619,6 +1777,11 @@ export default class StickyNotesExtension extends Extension {
         for (const [obj, id] of this._signals)
             obj.disconnect(id);
         this._signals = [];
+        for (const child of global.window_group.get_children()) {
+            if (child instanceof Meta.WindowActor && child.meta_window)
+                child.meta_window.disconnectObject(this._windowOwner);
+        }
+        this._windowOwner = null;
 
         if (this._saveId) {
             GLib.source_remove(this._saveId);
@@ -1652,7 +1815,8 @@ export default class StickyNotesExtension extends Extension {
             copy.destroy();
         this._previews = null;
 
-        Main.layoutManager.removeChrome(this._layer);
+        if (this._layerOnTop)
+            Main.layoutManager.removeChrome(this._layer);
         this._layer.destroy();
         this._layer = null;
         this._guides = null;
@@ -1750,6 +1914,22 @@ export default class StickyNotesExtension extends Extension {
         this._settings.set_boolean('live-markdown', value);
     }
 
+    get keepOnTop() {
+        return this._settings?.get_boolean('keep-on-top') ?? true;
+    }
+
+    set keepOnTop(value) {
+        this._settings.set_boolean('keep-on-top', value);
+    }
+
+    get monospace() {
+        return this._settings.get_boolean('monospace-font');
+    }
+
+    set monospace(value) {
+        this._settings.set_boolean('monospace-font', value);
+    }
+
     get zoomOnEdit() {
         return this._settings.get_boolean('zoom-on-edit');
     }
@@ -1843,6 +2023,7 @@ export default class StickyNotesExtension extends Extension {
             w: DEFAULT_W,
             h: DEFAULT_H,
             colour,
+            monospace: this.monospace,
             text: '',
             modified: Date.now(),
         };
@@ -2436,18 +2617,80 @@ export default class StickyNotesExtension extends Extension {
         this._saveNow();
     }
 
-    _addNote(data) {
+    _addNote(data, areas = monitorWorkAreas()) {
         data.id ??= GLib.uuid_string_random();
         data.w = Math.max(MIN_W, data.w ?? DEFAULT_W);
         data.h = Math.max(MIN_H, data.h ?? DEFAULT_H);
         if (data.x == null || data.y == null)
             Object.assign(data, this._freeSpot(data.w, data.h, null));
+        fitNoteToWorkAreas(data, areas);
         const note = new Note(this, data);
         this._layer.add_child(note.actor);
         Main.layoutManager.trackChrome(note.actor, {trackFullscreen: true});
-        note.clampToScreen();
         this._notes.set(data.id, note);
         return note;
+    }
+
+    // Put the layer where Keep On Top says. On top it is chrome in the UI
+    // group; otherwise it sits among the windows, above the wallpaper and any
+    // desktop-icons window but below every other window.
+    _placeLayer() {
+        const onTop = this.keepOnTop;
+        if (onTop === this._layerOnTop)
+            return;
+        if (this._layerOnTop === true)
+            Main.layoutManager.removeChrome(this._layer);
+        else if (this._layerOnTop === false)
+            global.window_group.remove_child(this._layer);
+        this._layerOnTop = onTop;
+
+        if (onTop) {
+            Main.layoutManager.addChrome(this._layer);
+            const ui = Main.layoutManager.uiGroup;
+            if (Main.layoutManager.panelBox.get_parent() === ui)
+                ui.set_child_below_sibling(this._layer, Main.layoutManager.panelBox);
+        } else {
+            global.window_group.add_child(this._layer);
+            this._restackDesktopLayer();
+        }
+    }
+
+    // A desktop-icons window: of DESKTOP type, or (for the GTK4 Desktop Icons
+    // extension, which only types its window DESKTOP some time after mapping
+    // it) titled "@!x,y;FLAGS" with the keep-at-bottom flag B and no T.
+    _isDesktopWindow(win) {
+        if (!win)
+            return false;
+        if (win.get_window_type() === Meta.WindowType.DESKTOP)
+            return true;
+        const flags = /^@!-?\d+,-?\d+;([A-Z]*)/.exec(win.get_title() ?? '')?.[1];
+        return !!flags && flags.includes('B') && !flags.includes('T');
+    }
+
+    // Watch a window actor for the changes that make it a desktop window, so
+    // the layer is placed above it as soon as it becomes one.
+    _watchWindow(actor) {
+        const win = actor instanceof Meta.WindowActor ? actor.meta_window : null;
+        if (!win)
+            return;
+        win.disconnectObject(this._windowOwner);
+        win.connectObject(
+            'notify::window-type', () => this._restackDesktopLayer(),
+            'notify::title', () => this._restackDesktopLayer(),
+            this._windowOwner);
+    }
+
+    _restackDesktopLayer() {
+        if (this._layerOnTop !== false || !this._layer)
+            return;
+        const group = global.window_group;
+        let below = Main.layoutManager._backgroundGroup;
+        for (const child of group.get_children()) {
+            if (child instanceof Meta.WindowActor && this._isDesktopWindow(child.meta_window))
+                below = child;
+        }
+        if (below && this._layer.get_previous_sibling() !== below)
+            group.set_child_above_sibling(this._layer, below);
     }
 
     _syncLayer() {

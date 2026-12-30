@@ -13,6 +13,14 @@
       <default>false</default>
       <summary>Enlarge and centre a note while it is being edited</summary>
     </key>
+    <key name="monospace-font" type="b">
+      <default>true</default>
+      <summary>Monospace font for new notes and for notes that have no font of their own; off uses the normal interface font</summary>
+    </key>
+    <key name="keep-on-top" type="b">
+      <default>true</default>
+      <summary>Show notes above windows; off puts them on the desktop, beneath windows</summary>
+    </key>
     <key name="snap-notes" type="b">
       <default>false</default>
       <summary>Snap a moved or resized note to nearby notes when it's let go</summary>
